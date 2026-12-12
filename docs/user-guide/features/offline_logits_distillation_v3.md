@@ -126,14 +126,15 @@ Arrow file, releasing each input segment as it goes, uploads or copies the compl
 file to the destination, and removes the temporary file after success. No extra writer
 process is started, and no full-flush payload is pickled through the worker queue.
 
-`--logits-save-shared-memory-gb` (`teacher_save.shared_memory_gb` in native recipes)
-sets a per-writer GiB budget across current and outstanding intervals. By default,
-local processes share 80% of the available `/dev/shm` space. One complete save interval
-must fit the budget; otherwise shorten `--save-interval` or increase the budget and
-container shared-memory capacity. An earlier flush still holding space applies
-backpressure rather than allowing unbounded memory growth. Shared memory counts
-against the job's host RAM limit. Upload failures retain the local file and do not
-publish the flush or advance its tracker.
+Shared memory holds at most the current save interval and one earlier flush that the
+worker is still uploading. If an older flush is still uploading, the teacher waits.
+Each writer may also use at most its share of 80% of the node's free `/dev/shm`, split
+evenly among the node's writers. One writer runs per tensor- and context-parallel
+group on the last pipeline stage. One complete save interval must fit that share;
+otherwise shorten `--save-interval` or give the job more shared memory. Shared memory
+counts against the job's host RAM limit. If the async checkpoint worker exits, the
+teacher stops with an error instead of waiting. Upload failures retain the local file
+and do not publish the flush or advance its tracker.
 
 A dump job resumes like a Megatron checkpoint: it starts at `--override-ckpt-iteration`
 if given, else at the iteration in its `--save` progress tracker, else at zero (a training

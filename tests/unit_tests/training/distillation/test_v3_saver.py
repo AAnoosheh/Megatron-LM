@@ -202,6 +202,24 @@ def test_saver_writes_files_readable_by_replay(tmp_path, runtime_environment):
     live.close()
 
 
+def test_shared_memory_is_split_among_this_nodes_writers(monkeypatch):
+    import megatron.core.parallel_state as mpu
+
+    # (host, writer) for each last-stage rank: TP=2 and two hosts, so two writers per host.
+    ranks = [("a", True), ("a", False), ("a", True), ("a", False), ("b", True), ("b", False)]
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: len(ranks))
+    monkeypatch.setattr(
+        dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(slice(None), ranks)
+    )
+    monkeypatch.setattr(mpu, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(mpu, "get_tensor_and_data_parallel_group", lambda **kw: None)
+    monkeypatch.setattr(v3_saver.socket, "gethostname", lambda: "a")
+    saver = v3_saver.PairedLogitsSaver.__new__(v3_saver.PairedLogitsSaver)
+    saver.tp_rank = saver.cp_rank = 0
+    assert saver._local_writer_count() == 2
+
+
 def test_only_v3_extracts_vocabularies_above_17_bits():
     logits = torch.arange((1 << 17) + 1, dtype=torch.float32).reshape(1, 1, -1)
     legacy = _bare_saver(logits_saver.LogitsSaverHooks, k=2)

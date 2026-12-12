@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any
+from typing import Any, Callable
 
 import pyarrow as pa
 
@@ -35,34 +35,93 @@ def _unlink(name: str) -> None:
         segment.close()
 
 
-class SharedFlushBuffer:
-    """Bound current and outstanding flush data by a per-writer byte budget."""
+def shared_memory_budget(local_writers: int) -> int:
+    """Return one writer's share of 80% of the currently free /dev/shm space.
 
-    def __init__(self, max_bytes: int | None = None, failure_event: Any = None) -> None:
-        available = os.statvfs("/dev/shm")
-        available_bytes = available.f_bavail * available.f_frsize
-        local_size = int(
-            os.environ.get("LOCAL_WORLD_SIZE", os.environ.get("SLURM_NTASKS_PER_NODE", "1")).split(
-                "("
-            )[0]
+    Call before any writer on the node allocates, so every writer sees the same space.
+    """
+    stats = os.statvfs("/dev/shm")
+    available = stats.f_bavail * stats.f_frsize
+    budget = available * 4 // (5 * max(1, local_writers))
+    if budget <= 0:
+        raise ValueError(
+            f"Offline KD V3 dumps need free /dev/shm space; {available} bytes are available"
         )
-        self.max_bytes = available_bytes * 4 // (5 * local_size) if max_bytes is None else max_bytes
-        if self.max_bytes <= 0 or self.max_bytes * local_size > available_bytes:
-            raise ValueError(
-                f"V3 shared-memory budget {self.max_bytes} bytes/writer does not fit "
-                f"{available_bytes} available /dev/shm bytes across {local_size} local processes"
-            )
+    return budget
+
+
+class SharedFlushBuffer:
+    """Hold the current interval and at most one earlier flush in shared memory.
+
+    The earlier flush is the one the async checkpoint worker is still compressing and
+    uploading. ``max_bytes`` caps their combined size in case a single flush is large.
+    """
+
+    _WARN_SECONDS = 600
+
+    def __init__(
+        self,
+        max_bytes: int,
+        failure_event: Any = None,
+        worker_alive: Callable[[], bool] | None = None,
+    ) -> None:
+        if max_bytes <= 0:
+            raise ValueError("The offline KD shared-memory budget must be positive")
+        self.max_bytes = max_bytes
         self.failure_event = failure_event
+        self.worker_alive = worker_alive
         self.current: list[dict[str, Any]] = []
-        self.owned: dict[str, int] = {}
-        self.current_bytes = self.held_bytes = 0
+        self.current_bytes = 0
+        # One {segment name: size} map per flush handed to the worker and not yet consumed.
+        self.outstanding: list[dict[str, int]] = []
         self.schema = None
 
+    @property
+    def owned(self) -> dict[str, int]:
+        """Segments this writer must remove if the worker never consumes them."""
+        owned = {part["name"]: part["size"] for part in self.current}
+        for flush in self.outstanding:
+            owned.update(flush)
+        return owned
+
+    @property
+    def held_bytes(self) -> int:
+        return self.current_bytes + sum(sum(flush.values()) for flush in self.outstanding)
+
     def _reap(self) -> None:
-        for name, size in list(self.owned.items()):
-            if not os.path.exists("/dev/shm/" + name):
-                self.held_bytes -= size
-                del self.owned[name]
+        """Forget segments the worker has already consumed and unlinked."""
+        for flush in self.outstanding:
+            for name in [name for name in flush if not os.path.exists("/dev/shm/" + name)]:
+                del flush[name]
+        self.outstanding = [flush for flush in self.outstanding if flush]
+
+    def _must_wait(self, size: int) -> bool:
+        return len(self.outstanding) > 1 or self.held_bytes + size > self.max_bytes
+
+    def _wait_for_worker(self, size: int) -> None:
+        """Block until the worker releases enough space, failing if it cannot."""
+        started = last_warning = time.monotonic()
+        while True:
+            self._reap()
+            if not self._must_wait(size):
+                return
+            if self.failure_event is not None and self.failure_event.is_set():
+                raise RuntimeError("Offline KD shared-buffer writer failed")
+            if self.worker_alive is not None and not self.worker_alive():
+                raise RuntimeError(
+                    "The async checkpoint worker exited before releasing offline KD shared memory"
+                )
+            now = time.monotonic()
+            if now - last_warning >= self._WARN_SECONDS:
+                last_warning = now
+                print(
+                    f"WARNING: offline KD teacher has waited {now - started:.0f}s for the async "
+                    "checkpoint worker to upload earlier flushes",
+                    flush=True,
+                )
+            # Uploads can legitimately take longer than the interval. Bound RAM,
+            # rather than rejecting a healthy worker because of an arbitrary timeout.
+            time.sleep(0.1)
 
     def append(self, batch: pa.RecordBatch) -> None:
         """Copy one committed iteration directly into an uncompressed IPC segment."""
@@ -75,18 +134,11 @@ class SharedFlushBuffer:
         size = size_sink.size()
         if self.current_bytes + size > self.max_bytes:
             raise MemoryError(
-                "The current offline KD flush exceeds its shared-memory budget; increase "
-                "--logits-save-shared-memory-gb or shorten --save-interval"
+                "The current offline KD flush exceeds this writer's share of /dev/shm; "
+                "shorten --save-interval or give the job more shared memory"
             )
-        while self.held_bytes + size > self.max_bytes:
-            self._reap()
-            if self.held_bytes + size <= self.max_bytes:
-                break
-            if self.failure_event is not None and self.failure_event.is_set():
-                raise RuntimeError("Offline KD shared-buffer writer failed")
-            # Uploads can legitimately take longer than the interval. Bound RAM,
-            # rather than rejecting a healthy worker because of an arbitrary timeout.
-            time.sleep(0.1)
+        if self._must_wait(size):
+            self._wait_for_worker(size)
         segment = SharedMemory(create=True, size=size, name="offline_kd_" + uuid.uuid4().hex)
         try:
             sink = pa.FixedSizeBufferWriter(pa.py_buffer(segment.buf))
@@ -102,9 +154,7 @@ class SharedFlushBuffer:
         finally:
             segment.close()
         self.current.append({"name": segment.name, "size": size})
-        self.owned[segment.name] = size
         self.current_bytes += size
-        self.held_bytes += size
         self.schema = schema
 
     def take(self) -> dict | None:
@@ -112,6 +162,7 @@ class SharedFlushBuffer:
         if not self.current:
             return None
         descriptor = {"batches": self.current, "schema": self.schema.serialize().to_pybytes()}
+        self.outstanding.append({part["name"]: part["size"] for part in self.current})
         self.current, self.current_bytes, self.schema = [], 0, None
         return descriptor
 
@@ -119,9 +170,7 @@ class SharedFlushBuffer:
         """Remove abandoned segments after async finalization or a failed run."""
         for name in self.owned:
             _unlink(name)
-        self.owned.clear()
-        self.current.clear()
-        self.current_bytes = self.held_bytes = 0
+        self.current, self.current_bytes, self.outstanding = [], 0, []
         self.schema = None
 
 

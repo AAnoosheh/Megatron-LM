@@ -5,6 +5,7 @@
 import json
 import multiprocessing as mp
 import os
+import socket
 import uuid
 from collections import OrderedDict
 from typing import Any, Callable
@@ -24,6 +25,15 @@ from .v3_replay import layout_options, token_map
 from .v3_storage import INDEX, REPLAY, Storage, flush_dir, part_name
 
 TRACKER = "latest_checkpointed_iteration.txt"
+
+
+def _checkpoint_worker_alive() -> bool:
+    """Whether the persistent async checkpoint worker can still release shared memory."""
+    from megatron.training import async_utils
+
+    queue = getattr(async_utils, "_async_calls_queue", None)
+    process = getattr(getattr(queue, "persistent_caller", None), "process", None)
+    return process is None or process.is_alive()
 
 
 class PairedLogitsSaver(LogitsSaverHooks):
@@ -69,7 +79,27 @@ class PairedLogitsSaver(LogitsSaverHooks):
         self._real_vocab_size = tokenizer_vocab_size()
         self.metadata_dict = initialize_dump_metadata(self)
         self._meta_bytes = json.dumps(self.metadata_dict, sort_keys=True).encode()
+        # Size the shared-memory share before any writer on this node has allocated.
+        local_writers = self._local_writer_count()
+        if self.tp_rank == self.cp_rank == 0:
+            from .v3_buffer import shared_memory_budget
+
+            self._shared_memory_budget = shared_memory_budget(local_writers)
         self._initialized = True
+
+    def _local_writer_count(self) -> int:
+        """Count the writers on this node; every last-stage rank joins once per run."""
+        if not dist.is_initialized():
+            return 1
+        from megatron.core import parallel_state as mpu
+
+        if not mpu.model_parallel_is_initialized():
+            return 1
+        group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+        host = socket.gethostname()
+        entries = [None] * dist.get_world_size(group)
+        dist.all_gather_object(entries, (host, self.tp_rank == self.cp_rank == 0), group=group)
+        return max(1, sum(1 for name, writer in entries if name == host and writer))
 
     def capture(self, batch: dict, *, hybrid: bool = False) -> None:
         """Capture the complete input before pipeline-stage fields are cleared."""
@@ -230,13 +260,14 @@ class PairedLogitsSaver(LogitsSaverHooks):
         """Keep iteration data in shared memory and only sample cursors in Python."""
         batch = record["batch"]
         if batch.num_rows:
-            from .v3_buffer import SharedFlushBuffer
+            from .v3_buffer import SharedFlushBuffer, shared_memory_budget
 
             if getattr(self, "_shared_buffer", None) is None:
-                gib = getattr(get_args(), "logits_save_shared_memory_gb", None)
+                budget = getattr(self, "_shared_memory_budget", None)
                 self._shared_buffer = SharedFlushBuffer(
-                    max_bytes=int(gib * (1 << 30)) if gib is not None else None,
+                    budget if budget is not None else shared_memory_budget(1),
                     failure_event=getattr(self, "_failure_event", None),
+                    worker_alive=_checkpoint_worker_alive,
                 )
             self._shared_buffer.append(batch)
         self._pending_writes[(record["start"], record["end"])] = {

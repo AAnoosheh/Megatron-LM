@@ -152,6 +152,46 @@ def test_outstanding_interval_applies_backpressure(tmp_path, monkeypatch):
         buffer.close()
 
 
+def test_at_most_one_earlier_flush_stays_in_flight(tmp_path, monkeypatch):
+    monkeypatch.setattr(v3_buffer.tempfile, "tempdir", str(tmp_path))
+    batch = _batch([0, 1])
+    buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20)
+    done = threading.Event()
+    try:
+        buffer.append(batch)
+        first = buffer.take()
+        buffer.append(batch)
+        buffer.take()
+        # Two flushes are in flight, so the next interval waits despite ample budget.
+        producer = threading.Thread(target=lambda: (buffer.append(batch), done.set()))
+        producer.start()
+        assert not done.wait(0.3)
+        staged = v3_buffer.stage_shared_file(first, "{}")
+        assert done.wait(5)
+        producer.join()
+        assert len(buffer.outstanding) == 1 and len(buffer.current) == 1
+        os.unlink(staged["local_path"])
+    finally:
+        for name in list(buffer.owned):
+            v3_buffer._unlink(name)
+        if "producer" in locals():
+            producer.join(5)
+        buffer.close()
+
+
+def test_waiting_for_an_exited_worker_raises():
+    batch = _batch([0, 1])
+    buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20, worker_alive=lambda: False)
+    try:
+        for _ in range(2):
+            buffer.append(batch)
+            buffer.take()
+        with pytest.raises(RuntimeError, match="worker exited"):
+            buffer.append(batch)
+    finally:
+        buffer.close()
+
+
 def test_staging_failure_preserves_owner_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(v3_buffer.tempfile, "tempdir", str(tmp_path))
     buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20)

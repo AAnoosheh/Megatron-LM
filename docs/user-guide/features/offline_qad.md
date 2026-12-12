@@ -97,6 +97,8 @@ def teacher():
     cfg.checkpoint.load = os.environ["TEACHER_CKPT"]
     cfg.checkpoint.pretrained_checkpoint = None
     cfg.checkpoint.save = str(root / "teacher-progress")
+    cfg.checkpoint.async_save = True  # Logits upload in the async checkpoint worker.
+    cfg.checkpoint.use_persistent_ckpt_worker = True
     cfg.offline_distillation = OfflineDistillationConfig(
         teacher_save=LogitsSaveConfig(
             directory=str(root / "corpus"), corpus_source="sft", top_k=16
