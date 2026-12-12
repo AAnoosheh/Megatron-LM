@@ -601,6 +601,7 @@ def _minimal_ckpt_cfg(seq_length: int = 128, async_save: bool = False, save_dir:
             verify_integrity=False,
             async_save=async_save,
             save_optim=False,
+            save_rng=False,
             non_persistent_ckpt_type=None,
             ckpt_assume_constant_structure=False,
             async_ckpt_use_cpu_shm=False,

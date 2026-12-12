@@ -135,6 +135,8 @@ def test_saving_from_a_trainable_model_warns_at_finalize(
     cfg = offline_run_config
     cfg.offline_distillation = _phase_config("teacher_save")
     cfg.train.freeze_all_layers = frozen
+    if frozen:  # A frozen V3 teacher must score deterministically.
+        cfg.model.transformer.hidden_dropout = cfg.model.transformer.attention_dropout = 0.0
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
     with caplog.at_level("WARNING", logger="megatron.training.config.container"):
         cfg.finalize()
